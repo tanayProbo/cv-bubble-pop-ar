@@ -1,0 +1,131 @@
+import cv2
+import numpy as np
+
+def _make_demo_frame(t: int, w: int = 640, h: int = 480) -> np.ndarray:
+    """Generate a rich animated synthetic test scene (no webcam needed)."""
+    y, x = np.mgrid[0:h, 0:w]
+    bg = np.zeros((h, w, 3), dtype=np.uint8)
+    bg[:, :, 0] = np.clip(30 + 60 * np.sin(x * 0.01 + t * 0.05), 0, 255)
+    bg[:, :, 1] = np.clip(45 + 70 * np.cos(y * 0.012 - t * 0.03), 0, 255)
+    bg[:, :, 2] = np.clip(70 + 80 * np.sin((x + y) * 0.008 + t * 0.04), 0, 255)
+    cx = int(w * 0.5 + np.sin(t * 0.12) * 140)
+    cy = int(h * 0.5 + np.cos(t * 0.09) * 80)
+    cv2.circle(bg, (cx, cy), 65, (25, 220, 255), -1)
+    cv2.circle(bg, (cx, cy), 40, (255, 100, 30), -1)
+    cv2.rectangle(bg, (60, 80), (190, 210), (40, 200, 40), -1)
+    cv2.rectangle(bg, (w - 200, h - 180), (w - 60, h - 60), (220, 50, 180), -1)
+    cv2.putText(bg, "OPENCV DEMO", (20, 44), cv2.FONT_HERSHEY_SIMPLEX, 1.0, (245, 245, 245), 2, cv2.LINE_AA)
+    return bg
+
+
+def _open_source(args):
+    if args.demo:
+        return None, None
+    if args.input:
+        img = cv2.imread(args.input)
+        if img is not None:
+            return None, img
+        cap = cv2.VideoCapture(args.input)
+        return cap, None
+    cap = cv2.VideoCapture(args.camera)
+    return cap, None
+
+
+def _run_loop(args, title: str, process_fn, key_fn=None):
+    cap, static_img = _open_source(args)
+    frame_idx = 0
+    last_out = None
+    try:
+        while True:
+            if static_img is not None:
+                frame = static_img.copy()
+            elif cap is not None and cap.isOpened():
+                ok, frame = cap.read()
+                if not ok:
+                    break
+            else:
+                frame = _make_demo_frame(frame_idx)
+
+            out = process_fn(frame, frame_idx)
+            last_out = out
+            frame_idx += 1
+
+            if args.save_frame and frame_idx >= args.max_frames:
+                cv2.imwrite(args.save_frame, out)
+                break
+            if args.max_frames and frame_idx >= args.max_frames:
+                break
+            if not args.headless:
+                cv2.imshow(title, out)
+                key = cv2.waitKey(1 if static_img is None else 30) & 0xFF
+                if key in (ord("q"), 27):
+                    break
+                if key == ord("s"):
+                    cv2.imwrite(f"{title.lower().replace(' ', '_')}_{frame_idx}.png", out)
+                if key_fn is not None:
+                    key_fn(key)
+    finally:
+        if cap is not None:
+            cap.release()
+        if not args.headless:
+            cv2.destroyAllWindows()
+    if args.save_frame and last_out is not None and frame_idx < args.max_frames:
+        cv2.imwrite(args.save_frame, last_out)
+
+
+def _base_parser(desc: str):
+    import argparse
+    p = argparse.ArgumentParser(description=desc)
+    p.add_argument("--camera", type=int, default=0, help="Webcam index")
+    p.add_argument("--input", type=str, default=None, help="Path to image or video")
+    p.add_argument("--demo", action="store_true", help="Run built-in synthetic demo")
+    p.add_argument("--headless", action="store_true", help="Disable GUI window")
+    p.add_argument("--max-frames", type=int, default=0, help="Stop after N frames (0=unlimited)")
+    p.add_argument("--save-frame", type=str, default=None, help="Save final frame to PNG")
+    return p
+
+
+def main():
+    args = _base_parser("AR soap bubble pop game").parse_args()
+    rng = np.random.default_rng(33)
+    state = {"prev": None, "bubbles": [], "popped": 0}
+
+    def process(frame, idx):
+        h, w = frame.shape[:2]
+        gray = cv2.GaussianBlur(cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY), (9, 9), 0)
+        motion = np.zeros_like(gray)
+        if state["prev"] is not None and state["prev"].shape == gray.shape:
+            _, motion = cv2.threshold(cv2.absdiff(state["prev"], gray), 22, 255, cv2.THRESH_BINARY)
+        state["prev"] = gray
+        if len(state["bubbles"]) < 8 and idx % 10 == 0:
+            state["bubbles"].append([float(rng.integers(50, w - 50)), float(h + 15),
+                                     int(rng.integers(18, 34)), float(rng.uniform(1.8, 3.8))])
+        out = frame.copy()
+        alive = []
+        for bx, by, r, sp in state["bubbles"]:
+            by -= sp
+            ix, iy = int(bx), int(by)
+            if 0 < iy < h and np.count_nonzero(motion[max(0, iy - r):min(h, iy + r), max(0, ix - r):min(w, ix + r)]) > r * 4:
+                state["popped"] += 1
+                cv2.circle(out, (ix, iy), r + 8, (255, 255, 255), 2)
+                continue
+            if by > -40:
+                overlay = out.copy()
+                cv2.circle(overlay, (ix, iy), r, (255, 220, 180), -1)
+                out = cv2.addWeighted(overlay, 0.25, out, 0.75, 0)
+                cv2.circle(out, (ix, iy), r, (255, 255, 255), 2)
+                cv2.circle(out, (ix - r // 3, iy - r // 3), max(3, r // 5), (255, 255, 255), -1)
+                alive.append([bx, by, r, sp])
+        state["bubbles"] = alive
+        cv2.putText(out, f"POPPED: {state['popped']}  [r] reset", (14, 34),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.7, (255, 255, 255), 2, cv2.LINE_AA)
+        return out
+
+    def on_key(k):
+        if k == ord("r"):
+            state["popped"] = 0
+
+    _run_loop(args, "CV Bubble Pop AR", process, on_key)
+
+if __name__ == "__main__":
+    main()
